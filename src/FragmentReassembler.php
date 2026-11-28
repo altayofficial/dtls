@@ -13,6 +13,18 @@ namespace altay\dtls;
  */
 final class FragmentReassembler{
 
+	/**
+	 * The longest message that is put back together. Only the certificate is of any size, and a
+	 * chain far longer than a peer ever sends still fits in this.
+	 */
+	private const MAX_MESSAGE_LENGTH = 65535;
+
+	/**
+	 * How far past the next expected message a fragment may be. A flight is a handful of messages,
+	 * so anything further ahead is not part of this handshake.
+	 */
+	private const MAX_SEQUENCE_AHEAD = 16;
+
 	/** @var array<int, array{type: int, length: int, body: string, seen: array<int, int>}> */
 	private array $partial = [];
 
@@ -46,6 +58,18 @@ final class FragmentReassembler{
 		}
 
 		$length = $fragment->totalLength ?? strlen($fragment->body);
+		if(
+			$length > self::MAX_MESSAGE_LENGTH ||
+			$fragment->fragmentOffset + strlen($fragment->body) > $length ||
+			$sequence < $this->nextSequence ||
+			$sequence >= $this->nextSequence + self::MAX_SEQUENCE_AHEAD ||
+			(isset($this->partial[$sequence]) && $this->partial[$sequence]["length"] !== $length)
+		){
+			//the buffer for a message is set aside from its first fragment, before anything about the
+			//peer has been checked, so what a fragment may ask for has to be bounded here. A bad one is
+			//dropped like any other invalid record rather than failing the handshake
+			return;
+		}
 		if(!isset($this->partial[$sequence])){
 			$this->partial[$sequence] = [
 				"type" => $fragment->type,
