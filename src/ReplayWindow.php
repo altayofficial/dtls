@@ -17,6 +17,20 @@ final class ReplayWindow{
 	private int $highest = -1;
 	private int $bitmap = 0;
 
+	/**
+	 * Whether accept() would take this sequence number, without recording it: a record is only
+	 * recorded once it has been authenticated.
+	 */
+	public function wouldAccept(int $sequence) : bool{
+		if($sequence > $this->highest){
+			return true;
+		}
+
+		$age = $this->highest - $sequence;
+
+		return $age < self::WINDOW && ($this->bitmap & (1 << $age)) === 0;
+	}
+
 	public function accept(int $sequence) : bool{
 		if($sequence > $this->highest){
 			$shift = $this->highest < 0 ? 0 : $sequence - $this->highest;
