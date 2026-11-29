@@ -194,17 +194,28 @@ final class Connection{
 	}
 
 	private function handleRecord(Record $record) : void{
-		if($record->epoch === 1 && !$this->replay->accept($record->sequence)){
-			return;
-		}
-
 		$fragment = $record->fragment;
 		if($record->epoch === 1){
 			if($this->cipher === null){
 				//keys are not ready yet, so this record cannot be for us
 				return;
 			}
-			$fragment = $this->cipher->open($record->type, $record->epoch, $record->sequence, $fragment);
+			if(!$this->replay->wouldAccept($record->sequence)){
+				return;
+			}
+			try{
+				$fragment = $this->cipher->open($record->type, $record->epoch, $record->sequence, $fragment);
+			}catch(DtlsException){
+				//RFC 6347 4.1.2.7: a record that does not authenticate is discarded and the connection
+				//goes on. Anybody who can get a datagram here can send one, so it must not cost the
+				//peer its connection, nor move the window the peer's own records are checked against
+				return;
+			}
+			$this->replay->accept($record->sequence);
+		}elseif($record->epoch !== 0 || $this->state === self::STATE_ESTABLISHED || $record->type === Protocol::CONTENT_APPLICATION_DATA){
+			//Only epoch 1 has keys. What comes in the clear is the handshake, and nothing but the
+			//handshake: no application data ever, and nothing at all once it is over
+			return;
 		}
 
 		switch($record->type){
@@ -219,6 +230,9 @@ final class Connection{
 				break;
 
 			case Protocol::CONTENT_ALERT:
+				if(strlen($fragment) < 2){
+					return;
+				}
 				$level = ord($fragment[0]);
 				$description = ord($fragment[1]);
 				if($description === Protocol::ALERT_CLOSE_NOTIFY){
