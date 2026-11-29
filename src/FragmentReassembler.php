@@ -33,15 +33,21 @@ final class FragmentReassembler{
 	private const MAX_PIECES = 64;
 
 	/**
+	 * How many strings the bytes of one message may be held in before the ones that follow one
+	 * another are put together. Bytes are kept as they came, so fragments of one byte would each
+	 * leave an array entry behind otherwise.
+	 */
+	private const MAX_PARTS = 256;
+
+	/**
 	 * The pieces of a message are the byte ranges received so far, as [start, end), in order, and
-	 * joined whenever they overlap or touch.
+	 * joined whenever they overlap or touch. The parts are the bytes of those ranges, each under
+	 * the offset it starts at. No two parts overlap, and the body is built from them once, when
+	 * the message is whole.
 	 *
-	 * @var array<int, array{type: int, length: int, body: string, pieces: list<array{int, int}>}>
+	 * @var array<int, array{type: int, length: int, pieces: list<array{int, int}>, parts: array<int, string>}>
 	 */
 	private array $partial = [];
-
-	/** @var array<int, true> */
-	private array $released = [];
 
 	private int $nextSequence = 0;
 
@@ -49,26 +55,8 @@ final class FragmentReassembler{
 		$this->nextSequence = $firstSequence;
 	}
 
-	/**
-	 * Marks every message up to (but excluding) the given sequence as already handled.
-	 *
-	 * Used after a HelloVerifyRequest exchange, where the cookie round trip is not part of the
-	 * handshake proper and must not be replayed into the transcript.
-	 */
-	public function skipTo(int $sequence) : void{
-		for($i = $this->nextSequence; $i < $sequence; $i++){
-			$this->released[$i] = true;
-		}
-		$this->nextSequence = $sequence;
-	}
-
 	public function push(HandshakeMessage $fragment) : void{
 		$sequence = $fragment->messageSequence;
-		if(isset($this->released[$sequence])){
-			//a retransmission of something already handed on
-			return;
-		}
-
 		$length = $fragment->totalLength ?? strlen($fragment->body);
 		$start = $fragment->fragmentOffset;
 		$end = $start + strlen($fragment->body);
@@ -78,11 +66,16 @@ final class FragmentReassembler{
 			($end === $start && $length > 0) ||
 			$sequence < $this->nextSequence ||
 			$sequence >= $this->nextSequence + self::MAX_SEQUENCE_AHEAD ||
-			(isset($this->partial[$sequence]) && $this->partial[$sequence]["length"] !== $length)
+			(isset($this->partial[$sequence]) && (
+				$this->partial[$sequence]["length"] !== $length ||
+				$this->partial[$sequence]["type"] !== $fragment->type
+			))
 		){
-			//the buffer for a message is set aside from its first fragment, before anything about the
-			//peer has been checked, so what a fragment may ask for has to be bounded here. An empty
-			//fragment of a message that has a body brings nothing and is not worth keeping track of.
+			//a message is opened by its first fragment, before anything about the peer has been
+			//checked, so what a fragment may ask for has to be bounded here. A message that was
+			//released already is behind the next expected one, and an empty fragment of a message
+			//that has a body brings nothing. A fragment has to agree with the ones held for its
+			//message on the length and on the type, or they would be released as something else.
 			//A bad one is dropped like any other invalid record rather than failing the handshake
 			return;
 		}
@@ -90,8 +83,8 @@ final class FragmentReassembler{
 			$this->partial[$sequence] = [
 				"type" => $fragment->type,
 				"length" => $length,
-				"body" => str_repeat("\x00", $length),
-				"pieces" => []
+				"pieces" => [],
+				"parts" => []
 			];
 		}
 		if($length === 0){
@@ -99,17 +92,23 @@ final class FragmentReassembler{
 			return;
 		}
 
-		$pieces = self::join($this->partial[$sequence]["pieces"], $start, $end);
-		if(count($pieces) > self::MAX_PIECES){
-			//one separate piece too many. The peer sends it again if it was a real one, and by then
-			//what is missing in between may have arrived
+		$slot = &$this->partial[$sequence];
+		[$pieces, $missing] = self::join($slot["pieces"], $start, $end);
+		if($missing === [] || count($pieces) > self::MAX_PIECES){
+			//either all of it is held already, as with a retransmission, or it is one separate piece
+			//too many. The peer sends that one again if it was a real one, and by then what is
+			//missing in between may have arrived
 			return;
 		}
 
-		$slot = &$this->partial[$sequence];
-		$slot["body"] = substr_replace($slot["body"], $fragment->body, $start, $end - $start);
+		//only the bytes that were missing are kept, so what is held is never copied or written over
+		foreach($missing as [$from, $to]){
+			$slot["parts"][$from] = substr($fragment->body, $from - $start, $to - $from);
+		}
 		$slot["pieces"] = $pieces;
-		unset($slot);
+		if(count($slot["parts"]) > self::MAX_PARTS){
+			$slot["parts"] = self::gather($slot["parts"]);
+		}
 	}
 
 	/**
@@ -117,11 +116,15 @@ final class FragmentReassembler{
 	 *
 	 * @param list<array{int, int}> $pieces
 	 *
-	 * @return list<array{int, int}>
+	 * @return array{list<array{int, int}>, list<array{int, int}>} the pieces with the range joined
+	 *                                                             in, and what no piece held of it
 	 */
 	private static function join(array $pieces, int $start, int $end) : array{
 		$joined = [];
+		$missing = [];
 		$placed = false;
+		$reached = $start;
+		$last = $end;
 		foreach($pieces as [$from, $to]){
 			if($to < $start){
 				$joined[] = [$from, $to];
@@ -133,6 +136,10 @@ final class FragmentReassembler{
 				$joined[] = [$from, $to];
 			}else{
 				//overlaps the new range or touches it: the new range takes it in
+				if($from > $reached){
+					$missing[] = [$reached, $from];
+				}
+				$reached = max($reached, $to);
 				$start = min($start, $from);
 				$end = max($end, $to);
 			}
@@ -140,8 +147,42 @@ final class FragmentReassembler{
 		if(!$placed){
 			$joined[] = [$start, $end];
 		}
+		if($reached < $last){
+			$missing[] = [$reached, $last];
+		}
 
-		return $joined;
+		return [$joined, $missing];
+	}
+
+	/**
+	 * Puts the parts that follow one another into one string, which leaves one part for each piece.
+	 *
+	 * @param array<int, string> $parts
+	 *
+	 * @return array<int, string>
+	 */
+	private static function gather(array $parts) : array{
+		ksort($parts);
+		$gathered = [];
+		$run = [];
+		$runStart = 0;
+		$runEnd = 0;
+		foreach($parts as $offset => $bytes){
+			if($offset !== $runEnd && $run !== []){
+				$gathered[$runStart] = implode("", $run);
+				$run = [];
+			}
+			if($run === []){
+				$runStart = $offset;
+			}
+			$run[] = $bytes;
+			$runEnd = $offset + strlen($bytes);
+		}
+		if($run !== []){
+			$gathered[$runStart] = implode("", $run);
+		}
+
+		return $gathered;
 	}
 
 	/**
@@ -158,8 +199,9 @@ final class FragmentReassembler{
 				break;
 			}
 
-			$ready[] = new HandshakeMessage($slot["type"], $this->nextSequence, $slot["body"]);
-			$this->released[$this->nextSequence] = true;
+			//the parts of a whole message follow one another from its first byte to its last
+			$body = self::gather($slot["parts"])[0] ?? "";
+			$ready[] = new HandshakeMessage($slot["type"], $this->nextSequence, $body);
 			unset($this->partial[$this->nextSequence]);
 			$this->nextSequence++;
 		}
@@ -168,7 +210,7 @@ final class FragmentReassembler{
 	}
 
 	/**
-	 * @param array{type: int, length: int, body: string, pieces: list<array{int, int}>} $slot
+	 * @param array{type: int, length: int, pieces: list<array{int, int}>, parts: array<int, string>} $slot
 	 */
 	private function isComplete(array $slot) : bool{
 		//pieces that touch are joined, so a whole message is one piece from its first byte to its last
