@@ -25,7 +25,19 @@ final class FragmentReassembler{
 	 */
 	private const MAX_SEQUENCE_AHEAD = 16;
 
-	/** @var array<int, array{type: int, length: int, body: string, seen: array<int, int>}> */
+	/**
+	 * How many separate pieces of one message may be waiting for the bytes between them. Fragments
+	 * that follow or overlap one another join into a single piece, so there is more than one only
+	 * while something sent earlier is still missing.
+	 */
+	private const MAX_PIECES = 64;
+
+	/**
+	 * The pieces of a message are the byte ranges received so far, as [start, end), in order, and
+	 * joined whenever they overlap or touch.
+	 *
+	 * @var array<int, array{type: int, length: int, body: string, pieces: list<array{int, int}>}>
+	 */
 	private array $partial = [];
 
 	/** @var array<int, true> */
@@ -58,16 +70,20 @@ final class FragmentReassembler{
 		}
 
 		$length = $fragment->totalLength ?? strlen($fragment->body);
+		$start = $fragment->fragmentOffset;
+		$end = $start + strlen($fragment->body);
 		if(
 			$length > self::MAX_MESSAGE_LENGTH ||
-			$fragment->fragmentOffset + strlen($fragment->body) > $length ||
+			$end > $length ||
+			($end === $start && $length > 0) ||
 			$sequence < $this->nextSequence ||
 			$sequence >= $this->nextSequence + self::MAX_SEQUENCE_AHEAD ||
 			(isset($this->partial[$sequence]) && $this->partial[$sequence]["length"] !== $length)
 		){
 			//the buffer for a message is set aside from its first fragment, before anything about the
-			//peer has been checked, so what a fragment may ask for has to be bounded here. A bad one is
-			//dropped like any other invalid record rather than failing the handshake
+			//peer has been checked, so what a fragment may ask for has to be bounded here. An empty
+			//fragment of a message that has a body brings nothing and is not worth keeping track of.
+			//A bad one is dropped like any other invalid record rather than failing the handshake
 			return;
 		}
 		if(!isset($this->partial[$sequence])){
@@ -75,17 +91,57 @@ final class FragmentReassembler{
 				"type" => $fragment->type,
 				"length" => $length,
 				"body" => str_repeat("\x00", $length),
-				"seen" => []
+				"pieces" => []
 			];
+		}
+		if($length === 0){
+			//a message without a body is whole as soon as it is known
+			return;
+		}
+
+		$pieces = self::join($this->partial[$sequence]["pieces"], $start, $end);
+		if(count($pieces) > self::MAX_PIECES){
+			//one separate piece too many. The peer sends it again if it was a real one, and by then
+			//what is missing in between may have arrived
+			return;
 		}
 
 		$slot = &$this->partial[$sequence];
-		$slot["body"] = substr_replace($slot["body"], $fragment->body, $fragment->fragmentOffset, strlen($fragment->body));
-		$slot["seen"][$fragment->fragmentOffset] = max(
-			$slot["seen"][$fragment->fragmentOffset] ?? 0,
-			strlen($fragment->body)
-		);
+		$slot["body"] = substr_replace($slot["body"], $fragment->body, $start, $end - $start);
+		$slot["pieces"] = $pieces;
 		unset($slot);
+	}
+
+	/**
+	 * Adds the range [start, end) to the pieces of a message.
+	 *
+	 * @param list<array{int, int}> $pieces
+	 *
+	 * @return list<array{int, int}>
+	 */
+	private static function join(array $pieces, int $start, int $end) : array{
+		$joined = [];
+		$placed = false;
+		foreach($pieces as [$from, $to]){
+			if($to < $start){
+				$joined[] = [$from, $to];
+			}elseif($from > $end){
+				if(!$placed){
+					$joined[] = [$start, $end];
+					$placed = true;
+				}
+				$joined[] = [$from, $to];
+			}else{
+				//overlaps the new range or touches it: the new range takes it in
+				$start = min($start, $from);
+				$end = max($end, $to);
+			}
+		}
+		if(!$placed){
+			$joined[] = [$start, $end];
+		}
+
+		return $joined;
 	}
 
 	/**
@@ -112,21 +168,10 @@ final class FragmentReassembler{
 	}
 
 	/**
-	 * @param array{type: int, length: int, body: string, seen: array<int, int>} $slot
+	 * @param array{type: int, length: int, body: string, pieces: list<array{int, int}>} $slot
 	 */
 	private function isComplete(array $slot) : bool{
-		$offsets = $slot["seen"];
-		ksort($offsets);
-
-		$covered = 0;
-		foreach($offsets as $offset => $length){
-			if($offset > $covered){
-				//a hole - some fragment in the middle has not arrived yet
-				return false;
-			}
-			$covered = max($covered, $offset + $length);
-		}
-
-		return $covered >= $slot["length"];
+		//pieces that touch are joined, so a whole message is one piece from its first byte to its last
+		return $slot["length"] === 0 || $slot["pieces"] === [[0, $slot["length"]]];
 	}
 }
